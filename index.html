@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="es">
+    <head>
+        <title>Three.js - Simulación Física ITP: Tercera Persona Animada</title>
+        <meta charset=utf-8 />
+        <meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+        <link type="text/css" rel="stylesheet" href="./assets/css/main.css">
+        <link rel="icon" type="image/png" href="./assets/img/favicon.png">
+        <style>
+            body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; }
+            #container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 1; }
+            .footer { 
+                position: absolute; 
+                bottom: 0; 
+                width: 100%; 
+                z-index: 10; 
+                background: rgba(10, 10, 10, 0.8); 
+                color: #ddd;
+                padding: 10px 0;
+            }
+        </style>
+    </head>
+    <body>
+
+        <div id="loading-overlay" style="position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: #111; color: white; z-index: 9999; display: flex; flex-direction: column; justify-content: center; align-items: center;">
+            <div class="spinner-border text-primary mb-3" role="status" style="width: 3rem; height: 3rem;"></div>
+            <h3 class="text-white">Descargando Simulación de Sistemas...</h3>
+            <p class="text-muted text-center px-3">Esto puede tomar un momento debido al tamaño del escenario y los modelos 3D.</p>
+        </div>
+
+        <div id="container"></div>
+
+        <footer class="footer mt-auto py-3 shadow-lg">
+            <div class="container text-center">
+                <div class="row">
+                    <div class="col-md-6 text-md-start">
+                        <span class="text-muted">2026 Simulación de Sistemas - ITP</span>
+                    </div>
+                    <div class="col-md-6 text-md-end">
+                        <strong>Programador:</strong> Cristopher Rodríguez Pérez 
+                        <span class="badge bg-primary ms-2">Ing. Sistemas</span>
+                    </div>
+                </div>
+            </div>
+        </footer>
+
+        <script type="importmap">
+            {
+                "imports": {
+                    "three": "https://unpkg.com/three@latest/build/three.module.js",
+                    "three/addons/": "https://unpkg.com/three@latest/examples/jsm/"
+                }
+            }
+        </script>
+
+        <script type="module">
+            import * as THREE from 'three';
+            import Stats from 'three/addons/libs/stats.module.js';
+            import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+            import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+            import { Octree } from 'three/addons/math/Octree.js';
+            import { OctreeHelper } from 'three/addons/helpers/OctreeHelper.js';
+            import { Capsule } from 'three/addons/math/Capsule.js';
+
+            const clockTimer = new THREE.Timer();
+
+            // 1. ESCENA Y CONFIGURACIÓN VISUAL
+            const scene = new THREE.Scene();
+            scene.background = new THREE.Color( 0xaaccff );
+            scene.fog = new THREE.Fog( 0xaaccff, 15, 75 );
+
+            const camera = new THREE.PerspectiveCamera( 75, window.innerWidth / window.innerHeight, 0.2, 1000 );
+            camera.rotation.order = 'YXZ';
+
+            const fillLight1 = new THREE.HemisphereLight( 0xffeeaa, 0x080820, 1.2 );
+            scene.add( fillLight1 );
+
+            const directionalLight = new THREE.DirectionalLight( 0xffffff, 2.5 );
+            directionalLight.position.set( -15, 25, 10 );
+            directionalLight.castShadow = true;
+            directionalLight.shadow.camera.near = 1;
+            directionalLight.shadow.camera.far = 100;
+            directionalLight.shadow.camera.right = 40;
+            directionalLight.shadow.camera.left = -40;
+            directionalLight.shadow.camera.top  = 40;
+            directionalLight.shadow.camera.bottom = -40;
+            directionalLight.shadow.mapSize.width = 2048;
+            directionalLight.shadow.mapSize.height = 2048;
+            directionalLight.shadow.radius = 2;
+            directionalLight.shadow.bias = -0.0001;
+            scene.add( directionalLight );
+
+            const container = document.getElementById( 'container' );
+
+            const renderer = new THREE.WebGLRenderer( { antialias: true } );
+            renderer.setPixelRatio( window.devicePixelRatio );
+            renderer.setSize( window.innerWidth, window.innerHeight );
+            renderer.setAnimationLoop( animate );
+            renderer.shadowMap.enabled = true;
+            renderer.shadowMap.type = THREE.PCFShadowMap;
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = 1.5; 
+            renderer.outputColorSpace = THREE.SRGBColorSpace;
+            container.appendChild( renderer.domElement );
+
+            const stats = new Stats();
+            stats.domElement.style.position = 'absolute';
+            stats.domElement.style.top = '20px';
+            stats.domElement.style.right = '20px';
+            stats.domElement.style.left = 'auto';
+            container.appendChild( stats.domElement );
+
+            // 2. VARIABLES DE FÍSICA Y ENTIDADES
+            const GRAVITY = 35;
+            const NUM_SPHERES = 50;
+            const SPHERE_RADIUS = 0.12;
+            const STEPS_PER_FRAME = 5;
+
+            let arrojableModel = null; 
+            const playerMesh = new THREE.Group(); 
+            scene.add(playerMesh);
+
+            let characterModel = null; 
+            let mixer = null;
+            const actions = {};
+            let activeAction = null;
+            let estaAtacando = false;
+
+            const sphereGeometry = new THREE.IcosahedronGeometry( SPHERE_RADIUS, 5 );
+            const sphereMaterial = new THREE.MeshStandardMaterial( { transparent: true, opacity: 0 } );
+            const spheres = [];
+            let sphereIdx = 0;
+
+            for ( let i = 0; i < NUM_SPHERES; i++ ) {
+                const sphereMesh = new THREE.Mesh( sphereGeometry, sphereMaterial );
+                sphereMesh.visible = false;
+                scene.add( sphereMesh );
+
+                const modelGroup = new THREE.Group();
+                scene.add( modelGroup );
+
+                spheres.push( {
+                    mesh: sphereMesh,
+                    model: modelGroup,
+                    collider: new THREE.Sphere( new THREE.Vector3( 0, -100, 0 ), SPHERE_RADIUS ),
+                    velocity: new THREE.Vector3(),
+                    isCollided: false
+                } );
+            }
+
+            const worldOctree = new Octree();
+            const playerCollider = new Capsule( new THREE.Vector3( 0, 3, 0 ), new THREE.Vector3( 0, 3.85, 0 ), 0.35 );
+            const playerVelocity = new THREE.Vector3();
+            const playerDirection = new THREE.Vector3();
+
+            let playerOnFloor = false;
+            let mouseTime = 0;
+            const keyStates = {};
+
+            let cameraYaw = 0;
+            let cameraPitch = 0;
+
+            // 3. EVENTOS DE CONTROL
+            document.addEventListener( 'keydown', ( event ) => { keyStates[ event.code ] = true; } );
+            document.addEventListener( 'keyup',   ( event ) => { keyStates[ event.code ] = false; } );
+
+            container.addEventListener( 'mousedown', () => {
+                document.body.requestPointerLock();
+                mouseTime = performance.now();
+            } );
+
+            document.addEventListener( 'mouseup', () => {
+                if ( document.pointerLockElement !== null ) throwObject();
+            } );
+
+            document.body.addEventListener( 'mousemove', ( event ) => {
+                if ( document.pointerLockElement === document.body ) {
+                    cameraYaw   -= event.movementX / 600;
+                    cameraPitch -= event.movementY / 600;
+                    cameraPitch = Math.max( -Math.PI / 3, Math.min( Math.PI / 4, cameraPitch ) );
+                }
+            } );
+
+            window.addEventListener( 'resize', onWindowResize );
+
+            function onWindowResize() {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize( window.innerWidth, window.innerHeight );
+            }
+
+            function getForwardVector() {
+                const forward = new THREE.Vector3( 0, 0, -1 );
+                forward.applyAxisAngle( new THREE.Vector3( 0, 1, 0 ), cameraYaw );
+                return forward.normalize();
+            }
+
+            function getSideVector() {
+                const side = new THREE.Vector3( 1, 0, 0 );
+                side.applyAxisAngle( new THREE.Vector3( 0, 1, 0 ), cameraYaw );
+                return side.normalize();
+            }
+
+            function controls( deltaTime ) {
+                const speedDelta = deltaTime * ( playerOnFloor ? 30 : 10 );
+                if ( keyStates['KeyW'] ) playerVelocity.add( getForwardVector().multiplyScalar(  speedDelta ) );
+                if ( keyStates['KeyS'] ) playerVelocity.add( getForwardVector().multiplyScalar( -speedDelta ) );
+                if ( keyStates['KeyA'] ) playerVelocity.add( getSideVector().multiplyScalar( -speedDelta ) );
+                if ( keyStates['KeyD'] ) playerVelocity.add( getSideVector().multiplyScalar(  speedDelta ) );
+                if ( playerOnFloor && keyStates['Space'] ) playerVelocity.y = 16;
+            }
+
+            function throwObject() {
+                if ( actions[ 'throw' ] && !estaAtacando ) {
+                    estaAtacando = true;
+                    
+                    const prevAction = activeAction;
+                    activeAction = actions[ 'throw' ];
+                    
+                    if ( prevAction ) prevAction.fadeOut( 0.1 );
+                    activeAction.reset().fadeIn( 0.1 ).play();
+
+                    // Sincronización del cuchillo con el lanzamiento de brazo de Mixamo
+                    setTimeout( () => {
+                        const sphere = spheres[ sphereIdx ];
+                        sphere.isCollided = false;
+
+                        while ( sphere.model.children.length > 0 ) {
+                            sphere.model.remove( sphere.model.children[ 0 ] );
+                        }
+
+                        if ( arrojableModel ) {
+                            const clone = arrojableModel.clone();
+                            clone.scale.set( 15.0, 15.0, 15.0 ); 
+                            const box = new THREE.Box3().setFromObject( clone );
+                            const center = new THREE.Vector3();
+                            box.getCenter( center );
+                            clone.position.sub( center );
+                            clone.position.y -= 0.05;
+                            sphere.model.add( clone );
+                        }
+
+                        const targetDirection = new THREE.Vector3( 0, 0, -1 ).applyQuaternion( camera.quaternion ).normalize();
+                        
+                        const manoPos = new THREE.Vector3();
+                        let huesoMano = null;
+
+                        if (characterModel) {
+                            characterModel.traverse(child => {
+                                if (child.isBone && (child.name.toLowerCase().includes('righthand') || child.name.toLowerCase().endsWith('hand_r'))) {
+                                    huesoMano = child;
+                                }
+                            });
+                        }
+
+                        if (huesoMano) {
+                            huesoMano.getWorldPosition(manoPos);
+                        } else {
+                            manoPos.copy( playerCollider.start );
+                            manoPos.y += 1.2; 
+                        }
+
+                        sphere.collider.center.copy( manoPos ).addScaledVector( targetDirection, 0.2 );
+                        const impulse = 24 + 35 * ( 1 - Math.exp( ( mouseTime - performance.now() ) * 0.001 ) );
+                        sphere.velocity.copy( targetDirection ).multiplyScalar( impulse );
+                        sphere.velocity.addScaledVector( playerVelocity, 1.2 );
+
+                        sphere.model.lookAt( sphere.model.position.clone().add( sphere.velocity ) );
+                        sphereIdx = ( sphereIdx + 1 ) % spheres.length;
+                    }, 1390); 
+
+                    // Temporizador para restaurar el estado previo de animación
+                    setTimeout( () => {
+                        estaAtacando = false;
+                        
+                        const seMueveAhora = !!(keyStates['KeyW'] || keyStates['KeyS'] || keyStates['KeyA'] || keyStates['KeyD']);
+                        const nextAction = (seMueveAhora && playerOnFloor) ? actions[ 'walk' ] : actions[ 'idle' ];
+                        
+                        if ( activeAction !== nextAction ) {
+                            const prev = activeAction;
+                            activeAction = nextAction;
+                            if ( prev ) prev.fadeOut( 0.2 );
+                            activeAction.reset().fadeIn( 0.2 ).play();
+                        }
+                    }, activeAction.getClip().duration * 1000 );
+                }
+            }
+
+            function playerCollisions() {
+                const result = worldOctree.capsuleIntersect( playerCollider );
+                playerOnFloor = false;
+                if ( result ) {
+                    playerOnFloor = result.normal.y >= 0.15;
+                    if ( !playerOnFloor ) {
+                        playerVelocity.addScaledVector( result.normal, -result.normal.dot( playerVelocity ) );
+                    }
+                    if ( result.depth >= 1e-10 ) {
+                        playerCollider.translate( result.normal.multiplyScalar( result.depth ) );
+                    }
+                }
+            }
+
+            function updatePlayer( deltaTime ) {
+                let damping = Math.exp( -6 * deltaTime ) - 1;
+                if ( !playerOnFloor ) {
+                    playerVelocity.y -= GRAVITY * deltaTime;
+                    damping *= 0.1;
+                }
+                playerVelocity.addScaledVector( playerVelocity, damping );
+                const deltaPosition = playerVelocity.clone().multiplyScalar( deltaTime );
+                playerCollider.translate( deltaPosition );
+                playerCollisions();
+
+                playerMesh.position.set(
+                    playerCollider.start.x,
+                    playerCollider.start.y - playerCollider.radius,
+                    playerCollider.start.z
+                );
+
+                const targetCenter = new THREE.Vector3().copy( playerCollider.start );
+                targetCenter.y += 0.5;
+
+                const cameraOffset = new THREE.Vector3( 0, 0.6, 3.5 );
+                cameraOffset.applyAxisAngle( new THREE.Vector3( 1, 0, 0 ), cameraPitch );
+                cameraOffset.applyAxisAngle( new THREE.Vector3( 0, 1, 0 ), cameraYaw );
+
+                camera.position.copy( targetCenter ).add( cameraOffset );
+                camera.lookAt( targetCenter );
+            }
+
+            // MÁQUINA DE ESTADOS VISUAL: Ejecutada de forma externa por fotograma real
+            function updateCharacterAnimations() {
+                const seMueve = !!( keyStates['KeyW'] || keyStates['KeyS'] || keyStates['KeyA'] || keyStates['KeyD'] );
+
+                if ( characterModel ) {
+                    if ( mixer && !estaAtacando ) {
+                        let targetAction = ( seMueve && playerOnFloor ) ? actions[ 'walk' ] : actions[ 'idle' ];
+                        
+                        if ( activeAction !== targetAction && targetAction !== undefined ) {
+                            const oldAction = activeAction;
+                            activeAction = targetAction;
+                            
+                            if ( oldAction ) {
+                                oldAction.fadeOut( 0.15 ); 
+                            }
+                            
+                            activeAction
+                                .reset()
+                                .setEffectiveTimeScale( 1.0 )
+                                .setEffectiveWeight( 1.0 )
+                                .fadeIn( 0.15 )
+                                .play();
+                        }
+                    }
+
+                    if ( seMueve && !estaAtacando ) {
+                        const vFwd  = new THREE.Vector3( 0, 0, -1 ).applyAxisAngle( new THREE.Vector3( 0, 1, 0 ), cameraYaw ).normalize();
+                        const vSide = new THREE.Vector3( 1, 0,  0 ).applyAxisAngle( new THREE.Vector3( 0, 1, 0 ), cameraYaw ).normalize();
+
+                        const dir = new THREE.Vector3();
+                        if ( keyStates['KeyW'] ) dir.add( vFwd );
+                        if ( keyStates['KeyS'] ) dir.add( vFwd.clone().negate() );
+                        if ( keyStates['KeyA'] ) dir.add( vSide.clone().negate() );
+                        if ( keyStates['KeyD'] ) dir.add( vSide );
+
+                        if ( dir.lengthSq() > 0 ) {
+                            dir.normalize();
+                            characterModel.rotation.y = Math.atan2( dir.x, dir.z );
+                        }
+                    } else {
+                        if ( !estaAtacando ) characterModel.rotation.y = cameraYaw + Math.PI;
+                    }
+                }
+            }
+
+            function updateObjects( deltaTime ) {
+                spheres.forEach( sphere => {
+                    sphere.collider.center.addScaledVector( sphere.velocity, deltaTime );
+                    const result = worldOctree.sphereIntersect( sphere.collider );
+
+                    if ( result ) {
+                        sphere.velocity.addScaledVector( result.normal, -result.normal.dot( sphere.velocity ) * 1.1 );
+                        sphere.collider.center.add( result.normal.multiplyScalar( result.depth ) );
+                        sphere.model.lookAt( sphere.model.position.clone().add( result.normal ) );
+                        sphere.model.rotateX( Math.PI / 2 );
+                        sphere.isCollided = true;
+                    } else {
+                        sphere.velocity.y -= GRAVITY * deltaTime;
+                        if ( sphere.velocity.length() > 0.5 && !sphere.isCollided ) {
+                            sphere.model.rotateX( deltaTime * 16.0 );
+                        }
+                    }
+
+                    const damping = Math.exp( -2.0 * deltaTime ) - 1;
+                    sphere.velocity.addScaledVector( sphere.velocity, damping );
+                } );
+
+                for ( const sphere of spheres ) {
+                    sphere.mesh.position.copy( sphere.collider.center );
+                    if ( sphere.model ) sphere.model.position.copy( sphere.collider.center );
+                }
+            }
+
+            // 4. SECCIÓN DE CARGA DE RECURSOS
+            const gltfLoader = new GLTFLoader();
+            const fbxLoader = new FBXLoader();
+
+            // Cargar Escenario GLTF (.glb)
+            gltfLoader.setPath( './models/gltf/' );
+            gltfLoader.load( 'collision-world.glb', ( gltf ) => {
+                const model = gltf.scene;
+                scene.add( model );
+                const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+
+                model.traverse( child => {
+                    if ( child.isMesh ) {
+                        const nameLower = ( child.name || '' ).toLowerCase();
+                        const matLower  = ( child.material.name || '' ).toLowerCase();
+
+                        const esVegetacion =
+                            nameLower.includes('grass') || nameLower.includes('plant') ||
+                            nameLower.includes('veg')   || nameLower.includes('leaf')  ||
+                            matLower.includes('grass')  || matLower.includes('plant')  ||
+                            matLower.includes('veg')    || matLower.includes('leaf');
+
+                        if ( esVegetacion ) {
+                            child.visible = false;
+                        } else {
+                            child.castShadow = true;
+                            child.receiveShadow = true;
+                            if ( child.material.map ) {
+                                child.material.map.anisotropy = maxAnisotropy;
+                                child.material.map.minFilter = THREE.LinearMipmapLinearFilter;
+                                child.material.map.magFilter = THREE.LinearFilter;
+                                child.material.map.colorSpace = THREE.SRGBColorSpace;
+                            }
+                            worldOctree.fromGraphNode( child );
+                        }
+                    }
+                } );
+
+                const helper = new OctreeHelper( worldOctree );
+                helper.visible = false;
+                scene.add( helper );
+            } );
+
+            // Cargar Cuchillo GLTF (.glb)
+            gltfLoader.load( 'knife.glb', ( gltf ) => {
+                arrojableModel = gltf.scene;
+                arrojableModel.traverse( child => {
+                    if ( child.isMesh ) {
+                        child.castShadow = true;
+                        child.receiveShadow = true;
+                        if ( child.material.map ) child.material.map.colorSpace = THREE.SRGBColorSpace;
+                    }
+                } );
+            } );
+
+            // Carga asíncrona FBX nativos de Mixamo desde Git LFS
+            fbxLoader.setPath( './models/fbx/' );
+
+            const cargarFBX = ( url ) => new Promise( ( resolve, reject ) =>
+                fbxLoader.load( url, resolve, undefined, reject )
+            );
+
+            Promise.all( [
+                cargarFBX( 'sobreviviente.fbx' ), 
+                cargarFBX( 'Idle.fbx' ), 
+                cargarFBX( 'Walking.fbx' ), 
+                cargarFBX( 'Throwing.fbx' )
+            ] ).then( ( [ fbxCharacter, fbxIdle, fbxWalk, fbxThrow ] ) => {
+
+                characterModel = fbxCharacter;
+                characterModel.scale.set( 0.0085, 0.0085, 0.0085 ); 
+                playerMesh.add( characterModel );
+
+                characterModel.traverse( child => {
+                    if ( child.isMesh ) {
+                        child.castShadow = true;
+                        child.receiveShadow = true;
+                        if ( child.material.map ) child.material.map.colorSpace = THREE.SRGBColorSpace;
+                    }
+                } );
+
+                mixer = new THREE.AnimationMixer( characterModel );
+
+                const idleClip = fbxIdle.animations[0];
+                const walkClip = fbxWalk.animations[0];
+                const throwClip = fbxThrow.animations[0];
+
+                if ( idleClip ) actions[ 'idle' ] = mixer.clipAction( idleClip );
+                if ( walkClip ) actions[ 'walk' ] = mixer.clipAction( walkClip );
+                if ( throwClip ) actions[ 'throw' ] = mixer.clipAction( throwClip );
+
+                if ( actions[ 'idle' ] ) {
+                    actions[ 'idle' ].setLoop( THREE.LoopRepeat );
+                    actions[ 'idle' ].clampWhenFinished = false;
+                }
+                if ( actions[ 'walk' ] ) {
+                    actions[ 'walk' ].setLoop( THREE.LoopRepeat ); 
+                    actions[ 'walk' ].clampWhenFinished = false;
+                }
+                if ( actions[ 'throw' ] ) {
+                    actions[ 'throw' ].setLoop( THREE.LoopOnce );
+                    actions[ 'throw' ].clampWhenFinished = true;
+                }
+
+                if ( actions[ 'idle' ] ) {
+                    activeAction = actions[ 'idle' ];
+                    activeAction.setEffectiveWeight( 1.0 );
+                    activeAction.play();
+                }
+
+                // OCULTAR LA PANTALLA DE CARGA DE FORMA SUAVE (Los archivos pesados de LFS se terminaron de procesar)
+                const overlay = document.getElementById('loading-overlay');
+                if (overlay) overlay.style.display = 'none';
+
+                console.log( '¡Estructura unificada lista! Animaciones cargadas:', Object.keys( actions ) );
+
+            } ).catch( err => {
+                console.error( 'Error en la carga de recursos FBX:', err );
+            } );
+
+            function teleportPlayerIfOob() {
+                if ( camera.position.y <= -25 ) {
+                    playerCollider.start.set( 0, 3, 0 );
+                    playerCollider.end.set( 0, 3.85, 0 );
+                    playerVelocity.set( 0, 0, 0 );
+                }
+            }
+
+            function animate() {
+                clockTimer.update();
+                const deltaEfectivo = clockTimer.getDelta();
+                
+                // Estabilizamos el delta de refresco para evitar lag spikes en las piernas
+                const deltaTimeLimitado = Math.min( 0.05, deltaEfectivo );
+                const deltaTimeFisica = deltaTimeLimitado / STEPS_PER_FRAME;
+
+                if ( mixer ) mixer.update( deltaTimeLimitado );
+
+                for ( let i = 0; i < STEPS_PER_FRAME; i++ ) {
+                    controls( deltaTimeFisica );
+                    updatePlayer( deltaTimeFisica );
+                    updateObjects( deltaTimeFisica );
+                    teleportPlayerIfOob();
+                }
+
+                // Render de esqueleto limpio a una sola evaluación por fotograma gráfico
+                updateCharacterAnimations();
+
+                renderer.render( scene, camera );
+                stats.update();
+            }
+        </script>
+    </body>
+</html>
